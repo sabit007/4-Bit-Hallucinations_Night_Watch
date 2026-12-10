@@ -1,0 +1,116 @@
+import unittest
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from service import ApiError, NightWatch
+
+
+CUSTOMER = {
+    "id": "C-1",
+    "segment": "GENERAL",
+    "age_band": "26-35",
+    "account_age_days": 1000,
+    "last_active_days": 1,
+    "avg_monthly_out": 20000,
+    "home_geo": "Dhaka",
+}
+
+
+def start(session_id, rules, capacity=2):
+    return {
+        "session_id": session_id,
+        "seq": 1,
+        "type": "SESSION_START",
+        "ts": "2026-12-10T23:00:00+06:00",
+        "received_at": "2026-12-10T23:00:00+06:00",
+        "config": {
+            "night_start": "2026-12-10T23:00:00+06:00",
+            "night_end": "2026-12-11T04:00:00+06:00",
+            "hold_capacity_per_hour": capacity,
+            "gap_timeout_ms": 1500,
+            "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 1000}],
+            "rules": rules,
+        },
+    }
+
+
+def rules(text):
+    return {
+        "version": "test",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [{"id": "R-1", "priority": 1, "enabled": True, "text": text}],
+    }
+
+
+def cashout(session_id, seq, amount):
+    timestamp = f"2026-12-10T23:00:{seq:02d}+06:00"
+    return {
+        "session_id": session_id,
+        "seq": seq,
+        "type": "MFS_CASHOUT",
+        "ts": timestamp,
+        "received_at": timestamp,
+        "customer": CUSTOMER,
+        "account_id": "A-1",
+        "amount": amount,
+        "agent_id": "AG-1",
+        "geo": "Dhaka",
+    }
+
+
+class ServiceTests(unittest.TestCase):
+    def test_hold_reservation_and_fraud_release_are_idempotent(self):
+        app = NightWatch()
+        text = "If the amount is at least 500, hold it as mule activity and keep checking the rest."
+        self.assertEqual(app.decide(start("S-HOLD", rules(text)))[0], 200)
+        status, held = app.decide(cashout("S-HOLD", 2, 500))
+        self.assertEqual(status, 200)
+        self.assertEqual(held["decision"], "HOLD")
+        self.assertEqual(held["balance_after"], 500)
+        self.assertNotIn("event.amount", held.get("facts", {}))
+
+        verdict = {
+            "session_id": "S-HOLD",
+            "seq": 3,
+            "type": "ANALYST_VERDICT",
+            "ts": "2026-12-10T23:01:00+06:00",
+            "received_at": "2026-12-10T23:01:00+06:00",
+            "ref_seq": 2,
+            "verdict": "FRAUD",
+        }
+        self.assertEqual(app.decide(verdict)[1]["decision"], "ACK")
+        self.assertEqual(app.sessions["S-HOLD"].balances["A-1"], 1000)
+        self.assertEqual(app.decide(cashout("S-HOLD", 2, 500))[1], held)
+
+    def test_most_severe_matching_rule_wins_and_freezes(self):
+        app = NightWatch()
+        two_rules = {
+            "version": "multi",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-HOLD",
+                    "priority": 1,
+                    "enabled": True,
+                    "text": "If the amount is at least 1, hold it as mule activity and keep checking the rest.",
+                },
+                {
+                    "id": "R-DECLINE",
+                    "priority": 2,
+                    "enabled": True,
+                    "text": "If the amount is at least 1, decline it as account takeover, freeze the account, and don't check any further rules.",
+                },
+            ],
+        }
+        app.decide(start("S-FREEZE", two_rules))
+        status, response = app.decide(cashout("S-FREEZE", 2, 100))
+        self.assertEqual(status, 200)
+        self.assertEqual(response["decision"], "DECLINE")
+        self.assertEqual(response["reason_codes"], ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"])
+        self.assertEqual(response["matched_rules"], ["R-HOLD", "R-DECLINE"])
+        self.assertEqual(response["actions"], [{"type": "FREEZE", "account_id": "A-1"}])
+
+
+if __name__ == "__main__":
+    unittest.main()
