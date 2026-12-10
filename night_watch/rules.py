@@ -1,8 +1,13 @@
 import re
 import unicodedata
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass, replace
 import logging
+import time
 from typing import Any
+
+from gemini import compile_translation
+from keywords import KEYWORDS
 
 
 class CompileError(ValueError):
@@ -10,6 +15,8 @@ class CompileError(ValueError):
 
 
 logger = logging.getLogger(__name__)
+_RULE_COMPILER = ThreadPoolExecutor(max_workers=48, thread_name_prefix="rule-compiler")
+RULESET_COMPILE_TIMEOUT = 5.0
 
 
 @dataclass(frozen=True)
@@ -35,7 +42,10 @@ def parse_ruleset(raw: dict[str, Any]) -> tuple[dict[str, str], list[Rule]]:
     return {"decision": default["decision"], "reason": default["reason"]}, parsed
 
 
-def parse_ruleset_best_effort(raw: Any) -> tuple[dict[str, str], list[Rule]]:
+def parse_ruleset_best_effort(
+    raw: Any,
+    previous_rules: list[Rule] | tuple[Rule, ...] = (),
+) -> tuple[dict[str, str], list[Rule]]:
     default = {"decision": "APPROVE", "reason": "NONE"}
     if not isinstance(raw, dict):
         return default, []
@@ -55,26 +65,109 @@ def parse_ruleset_best_effort(raw: Any) -> tuple[dict[str, str], list[Rule]]:
     ):
         default = {"decision": candidate["decision"], "reason": candidate["reason"]}
 
-    parsed = []
+    enabled_items = []
     items = raw.get("rules")
     if not isinstance(items, list):
-        return default, parsed
+        return default, []
     for item in items:
         if not isinstance(item, dict) or not item.get("enabled"):
             continue
+        enabled_items.append(item)
+
+    deadline = time.monotonic() + RULESET_COMPILE_TIMEOUT
+    futures = {
+        _RULE_COMPILER.submit(_compile_rule, item, deadline): item
+        for item in enabled_items
+    }
+    done, pending = wait(futures, timeout=RULESET_COMPILE_TIMEOUT)
+    parsed = []
+    previous_by_id = {rule.rule_id: rule for rule in previous_rules}
+    for future in done:
+        item = futures[future]
         try:
-            parsed.append(compile_rule(item))
-        except (CompileError, KeyError, TypeError, ValueError) as exc:
-            logger.warning(
-                "Skipping rule id=%r after compilation failed (%s)",
-                item.get("id"),
-                type(exc).__name__,
-            )
+            parsed.append(future.result())
+        except Exception as exc:
+            _reuse_or_skip(item, previous_by_id, parsed, exc)
+    for future in pending:
+        item = futures[future]
+        future.cancel()
+        try:
+            parsed.append(_build_rule(item, _regex_translation(item)))
+        except Exception as exc:
+            _reuse_or_skip(item, previous_by_id, parsed, exc)
     parsed.sort(key=lambda rule: (rule.priority, rule.rule_id))
     return default, parsed
 
 
 def compile_rule(item: dict[str, Any]) -> Rule:
+    return _compile_rule(item, time.monotonic() + RULESET_COMPILE_TIMEOUT)
+
+
+def _compile_rule(item: dict[str, Any], deadline: float) -> Rule:
+    text = item["text"]
+    compiled = compile_translation(text, lambda: _regex_translation(item), deadline)
+    return _build_rule(item, compiled)
+
+
+def _regex_translation(item: dict[str, Any]) -> dict[str, Any]:
+    parsed = _compile_rule_regex(item)
+    return {
+        "condition": parsed.condition,
+        "decision": parsed.decision,
+        "reason": parsed.reason,
+        "freeze": parsed.freeze,
+        "stop": parsed.stop,
+    }
+
+
+def _build_rule(item: dict[str, Any], compiled: dict[str, Any]) -> Rule:
+    text = item["text"]
+    deterministic_decision = _outcome(text, ("APPROVE", "HOLD", "DECLINE"))
+    deterministic_reason = _outcome(
+        text,
+        (
+            "ACCOUNT_TAKEOVER",
+            "MULE_ACTIVITY",
+            "SOCIAL_ENGINEERING_SCAM",
+            "CARD_TESTING",
+            "DORMANT_REACTIVATION",
+            "NONE",
+        ),
+    )
+    compiled["decision"] = deterministic_decision or compiled["decision"]
+    compiled["reason"] = deterministic_reason or compiled["reason"]
+    deterministic_freeze = _deterministic_flag(
+        text,
+        r"\bfreeze (?:the|this|their|the customer's) account\b",
+        r"\b(?:don['’]t|do not) freeze (?:the|this|their|the customer's) account\b",
+    )
+    deterministic_stop = _deterministic_flag(
+        text,
+        r"\b(?:don['’]t|do not) check any (?:further|more) rules\b",
+        r"\bkeep checking the rest\b",
+    )
+    if deterministic_freeze is not None:
+        compiled["freeze"] = deterministic_freeze
+    if deterministic_stop is not None:
+        compiled["stop"] = deterministic_stop
+    condition = _normalize_condition_facts(compiled["condition"])
+    return Rule(
+        rule_id=item["id"],
+        priority=item["priority"],
+        decision=compiled["decision"],
+        reason=compiled["reason"],
+        freeze=bool(compiled["freeze"] and compiled["decision"] == "DECLINE"),
+        stop=compiled["stop"],
+        condition=condition,
+        facts=frozenset(
+            fact
+            for fact in condition_facts(condition)
+            if fact != "UNDEFINED" and not fact.startswith("event.")
+        ),
+    )
+
+
+def _compile_rule_regex(item: dict[str, Any]) -> Rule:
     text = item["text"]
     decision = _outcome(text, ("APPROVE", "HOLD", "DECLINE"))
     reason = _outcome(
@@ -163,6 +256,61 @@ def compile_rule(item: dict[str, Any]) -> Rule:
         condition=condition,
         facts=mentioned,
     )
+
+
+def _deterministic_flag(text: str, positive: str, negative: str) -> bool | None:
+    has_positive = re.search(positive, text, re.IGNORECASE) is not None
+    has_negative = re.search(negative, text, re.IGNORECASE) is not None
+    if has_positive == has_negative:
+        return None if has_positive else False
+    return has_positive
+
+
+def _reuse_or_skip(
+    item: dict[str, Any],
+    previous_by_id: dict[str, Rule],
+    parsed: list[Rule],
+    exc: Exception,
+) -> None:
+    old_rule = previous_by_id.get(item.get("id"))
+    if old_rule is not None:
+        try:
+            parsed.append(replace(old_rule, priority=item["priority"]))
+            return
+        except (KeyError, TypeError, ValueError):
+            pass
+    logger.warning(
+        "Skipping rule id=%r after compilation failed (%s)",
+        item.get("id"),
+        type(exc).__name__,
+    )
+
+
+def condition_facts(condition: dict[str, Any]) -> frozenset[str]:
+    if "fact" in condition:
+        return frozenset({condition["fact"]})
+    children = condition.get("all", condition.get("any"))
+    if children is not None:
+        return frozenset().union(*(condition_facts(child) for child in children))
+    if "not" in condition:
+        return condition_facts(condition["not"])
+    return frozenset()
+
+
+def _normalize_condition_facts(condition: dict[str, Any]) -> dict[str, Any]:
+    if "fact" in condition:
+        fact = condition["fact"]
+        return {
+            **condition,
+            "fact": fact if fact in KEYWORDS else "UNDEFINED",
+        }
+    if "all" in condition:
+        return {"all": [_normalize_condition_facts(child) for child in condition["all"]]}
+    if "any" in condition:
+        return {"any": [_normalize_condition_facts(child) for child in condition["any"]]}
+    if "not" in condition:
+        return {"not": _normalize_condition_facts(condition["not"])}
+    return condition
 
 
 def _outcome(text: str, values: tuple[str, ...]) -> str | None:

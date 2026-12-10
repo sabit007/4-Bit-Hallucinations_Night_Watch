@@ -173,6 +173,16 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(response["matched_rules"], ["R-HOLD", "R-DECLINE"])
         self.assertEqual(response["actions"], [{"type": "FREEZE", "account_id": "A-1"}])
 
+    def test_unexpected_processing_exception_is_stored_as_error_response(self):
+        app = NightWatch()
+        app.decide(start("S-ERROR", rules("not a compilable spoken rule")))
+        session = app.sessions["S-ERROR"]
+        event = cashout("S-ERROR", 2, 100)
+        with patch.object(session, "_apply", side_effect=RuntimeError("internal detail")):
+            response = app.decide(event)
+            self.assertEqual(response, (500, {"error": "INTERNAL_ERROR"}))
+        self.assertEqual(app.decide(event), response)
+
 
 if __name__ == "__main__":
     unittest.main()

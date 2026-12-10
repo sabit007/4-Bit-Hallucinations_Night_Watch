@@ -3,10 +3,45 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from rules import CompileError, compile_rule, evaluate
+from rules import CompileError, compile_rule, condition_facts, evaluate, parse_ruleset_best_effort
 
 
 class RuleTests(unittest.TestCase):
+    def test_event_facts_are_separated_from_requested_builtin_facts(self):
+        rule = compile_rule(
+            {
+                "id": "R-EVENT-FACT",
+                "priority": 1,
+                "text": "If the amount is at least 500, hold it as mule activity and keep checking the rest.",
+            }
+        )
+        self.assertNotIn("event.amount", rule.facts)
+        self.assertIn("event.amount", condition_facts(rule.condition))
+
+    def test_failed_rules_update_reuses_previous_rule_with_new_priority(self):
+        previous = compile_rule(
+            {
+                "id": "R-SAME-ID",
+                "priority": 1,
+                "text": "If the amount is at least 500, hold it as mule activity and keep checking the rest.",
+            }
+        )
+        raw = {
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-SAME-ID",
+                    "priority": 9,
+                    "enabled": True,
+                    "text": "This wording has no compilable condition or outcome.",
+                }
+            ],
+        }
+        _, updated = parse_ruleset_best_effort(raw, [previous])
+        self.assertEqual(len(updated), 1)
+        self.assertEqual(updated[0].priority, 9)
+        self.assertEqual(updated[0].condition, previous.condition)
+
     def test_composed_conditions_compile_and_evaluate(self):
         rule = compile_rule(
             {
@@ -20,10 +55,8 @@ class RuleTests(unittest.TestCase):
                 ),
             }
         )
-        self.assertEqual(
-            rule.facts,
-            frozenset({"f.mins_since_sim_swap", "event.amount"}),
-        )
+        self.assertEqual(rule.facts, frozenset({"f.mins_since_sim_swap"}))
+        self.assertIn("event.amount", condition_facts(rule.condition))
         self.assertTrue(rule.freeze)
         self.assertTrue(rule.stop)
         self.assertTrue(
@@ -52,8 +85,8 @@ class RuleTests(unittest.TestCase):
                 ),
             }
         )
-        self.assertIn("f.failed_logins_15m", rule.facts)
-        self.assertFalse(evaluate(rule.condition, {"f.failed_logins_15m": None}))
+        self.assertEqual(rule.facts, frozenset())
+        self.assertFalse(evaluate(rule.condition, {"UNDEFINED": None}))
 
     def test_fixed_lookalike_windows_and_quoted_substrings(self):
         fixed = compile_rule(
@@ -95,8 +128,9 @@ class RuleTests(unittest.TestCase):
                 ),
             }
         )
-        self.assertTrue(all(fact.startswith("__undefined__.") for fact in rule.facts))
-        self.assertFalse(evaluate(rule.condition, {next(iter(rule.facts)): None}))
+        self.assertEqual(rule.facts, frozenset())
+        self.assertIn("UNDEFINED", condition_facts(rule.condition))
+        self.assertFalse(evaluate(rule.condition, {"UNDEFINED": None}))
 
     def test_undefined_condition_is_not_dropped_from_composed_rule(self):
         rule = compile_rule(
@@ -110,8 +144,9 @@ class RuleTests(unittest.TestCase):
                 ),
             }
         )
-        self.assertIn("event.amount", rule.facts)
-        self.assertTrue(any(fact.startswith("__undefined__.") for fact in rule.facts))
+        self.assertEqual(rule.facts, frozenset())
+        self.assertIn("event.amount", condition_facts(rule.condition))
+        self.assertIn("UNDEFINED", condition_facts(rule.condition))
         self.assertFalse(
             evaluate(
                 rule.condition,

@@ -26,6 +26,7 @@ The Night 0 fixture is not included in this repository; pass its local path to t
 ## Implementation and credits
 
 - Language/runtime: Python 3.10+ standard library (`http.server`, `threading`, `json`, `unittest`).
+- Runtime AI model: Google Gemini (configured by `GEMINI_MODEL`, otherwise an available Flash model) via REST, used only to translate rule texts, validated and cached.
 - AI tools: GitHub Copilot (implementation), Claude / Claude Code (specification critique and authorship of the replay test harness and test cases in `../test_harness/`), and ChatGPT (documentation-summary review).
 - The event documents and `Night_Watch_Night_0.json` are the source of truth. No Night 0 response is hard-coded.
 

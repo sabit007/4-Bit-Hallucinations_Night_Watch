@@ -1,5 +1,6 @@
 import copy
 import json
+import logging
 import re
 import threading
 import time
@@ -8,7 +9,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from facts import MONEY_IN, MONEY_OUT, compute_facts
-from rules import Rule, evaluate, parse_ruleset_best_effort
+from rules import Rule, condition_facts, evaluate, parse_ruleset_best_effort
+
+
+logger = logging.getLogger(__name__)
+SUBMIT_TIMEOUT = 7.5
 
 
 class ApiError(Exception):
@@ -240,6 +245,7 @@ class NightSession:
     def submit(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         seq = event["seq"]
         payload = _canonical_payload(event)
+        deadline = time.monotonic() + SUBMIT_TIMEOUT
         with self.condition:
             if seq in self.payloads:
                 if self.payloads[seq] != payload:
@@ -259,6 +265,13 @@ class NightSession:
             while True:
                 if seq in self.responses:
                     return copy.deepcopy(self.responses[seq])
+                remaining_total = deadline - time.monotonic()
+                if remaining_total <= 0:
+                    self.pending.pop(seq, None)
+                    if not self.pending:
+                        self.gap_started = None
+                    self.condition.notify_all()
+                    return 504, {"error": "PROCESSING_TIMEOUT"}
                 expected = self.last_seq + 1
                 if expected in self.pending:
                     next_event = self.pending.pop(expected)
@@ -275,7 +288,10 @@ class NightSession:
                 if self.pending:
                     if self.gap_started is None:
                         self.gap_started = time.monotonic()
-                    remaining = self.gap_timeout - (time.monotonic() - self.gap_started)
+                    remaining = min(
+                        self.gap_timeout - (time.monotonic() - self.gap_started),
+                        remaining_total,
+                    )
                     if remaining <= 0:
                         first_pending = min(self.pending)
                         self.last_seq = first_pending - 1
@@ -283,15 +299,26 @@ class NightSession:
                         continue
                     self.condition.wait(remaining)
                 else:
-                    self.condition.wait()
+                    self.condition.wait(remaining_total)
 
     def _process(self, event: dict[str, Any]) -> None:
         event.pop("_payload", None)
         seq = event["seq"]
         event_type = event["type"]
         self.payloads[seq] = _canonical_payload(event)
-        body = self._apply(event)
-        status = 200
+        try:
+            body = self._apply(event)
+            status = 200
+        except ApiError as exc:
+            status, body = exc.status, {"error": exc.code}
+        except Exception as exc:
+            logger.error(
+                "Internal event-processing failure (session_id=%r, seq=%s, error_type=%s)",
+                self.session_id,
+                seq,
+                type(exc).__name__,
+            )
+            status, body = 500, {"error": "INTERNAL_ERROR"}
         event.pop("_compiled", None)
         self.responses[seq] = (status, body)
         self.history.append(copy.deepcopy(event))
@@ -329,6 +356,7 @@ class NightSession:
         requested_facts: set[str] = set()
         for rule in self.rules:
             requested_facts.update(rule.facts)
+            requested_facts.update(condition_facts(rule.condition))
         evaluated_facts = compute_facts(
             event,
             self.history,
@@ -478,7 +506,12 @@ class NightWatch:
                 raise ApiError(400, "UNKNOWN_SESSION")
         self._validate_account_refs(session, event)
         if event_type == "RULES_UPDATE":
-            event["_compiled"] = parse_ruleset_best_effort(event["rules"])
+            with session.condition:
+                previous_rules = tuple(session.rules)
+            event["_compiled"] = parse_ruleset_best_effort(
+                event["rules"],
+                previous_rules,
+            )
         return session.submit(event)
 
     @staticmethod
@@ -522,7 +555,15 @@ class RequestHandler(BaseHTTPRequestHandler):
             status, body = exc.status, {"error": exc.code}
         except (BrokenPipeError, ConnectionResetError):
             return
-        self._send(status, body)
+        except Exception as exc:
+            logger.error("Unhandled HTTP request failure (%s)", type(exc).__name__)
+            status, body = 500, {"error": "INTERNAL_ERROR"}
+        try:
+            self._send(status, body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as exc:
+            logger.error("Unhandled HTTP response failure (%s)", type(exc).__name__)
 
     def _send(self, status: int, body: dict[str, Any]) -> None:
         encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")

@@ -37,6 +37,8 @@ Strictest decision wins (`DECLINE > HOLD > APPROVE`); `reason_codes` come only f
 - **Claude / Claude Code**: specification review and critique, and authorship of the replay test harness and its test cases in `test_harness/`.
 - **ChatGPT**: documentation-summary review.
 
+Runtime AI model: Google Gemini (configured by `GEMINI_MODEL`, otherwise an available Flash model) via REST, used only to translate rule texts, validated and cached.
+
 Every team member has reviewed the code and can explain it.
 
 ## Credits
