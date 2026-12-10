@@ -204,7 +204,12 @@ def _validate_config(config: Any) -> None:
 
 
 def _canonical_payload(event: dict[str, Any]) -> str:
-    return json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    payload = {
+        key: value
+        for key, value in event.items()
+        if key not in {"_compiled", "received_at"}
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 class NightSession:
@@ -231,7 +236,6 @@ class NightSession:
         self.gap_started: float | None = None
         self.default = {"decision": "APPROVE", "reason": "NONE"}
         self.rules: list[Rule] = []
-        self.default, self.rules = parse_ruleset_best_effort(config["rules"])
 
     def submit(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         seq = event["seq"]
@@ -288,16 +292,17 @@ class NightSession:
         self.payloads[seq] = _canonical_payload(event)
         body = self._apply(event)
         status = 200
+        event.pop("_compiled", None)
         self.responses[seq] = (status, body)
         self.history.append(copy.deepcopy(event))
 
     def _apply(self, event: dict[str, Any]) -> dict[str, Any]:
         event_type = event["type"]
         if event_type == "SESSION_START":
+            self.default, self.rules = event["_compiled"]
             return _ack()
         if event_type == "RULES_UPDATE":
-            default, rules = parse_ruleset_best_effort(event["rules"])
-            self.default, self.rules = default, rules
+            self.default, self.rules = event["_compiled"]
             return _ack()
         if event_type == "ANALYST_VERDICT":
             self._apply_verdict(event)
@@ -345,14 +350,16 @@ class NightSession:
         if matching_rules:
             severity = {"APPROVE": 0, "HOLD": 1, "DECLINE": 2}
             decision = max(matching_rules, key=lambda rule: severity[rule.decision]).decision
+            winners = [rule for rule in matching_rules if rule.decision == decision]
             selected_reasons = []
-            for rule in matching_rules:
-                if rule.reason != "NONE" and rule.reason not in selected_reasons:
+            for rule in winners:
+                if (
+                    rule.reason != "NONE"
+                    and rule.reason not in selected_reasons
+                ):
                     selected_reasons.append(rule.reason)
             reason_codes = selected_reasons or ["NONE"]
-            freeze = decision == "DECLINE" and any(
-                rule.decision == "DECLINE" and rule.freeze for rule in matching_rules
-            )
+            freeze = decision == "DECLINE" and any(rule.freeze for rule in winners)
         else:
             decision = self.default["decision"]
             reason_codes = [self.default["reason"]]
@@ -453,10 +460,12 @@ class NightWatch:
         self.sessions_lock = threading.Lock()
 
     def decide(self, raw_event: Any) -> tuple[int, dict[str, Any]]:
-        event = validate_event(raw_event)
+        event = dict(validate_event(raw_event))
+        event.pop("_compiled", None)
         session_id = event["session_id"]
         event_type = event["type"]
         if event_type == "SESSION_START":
+            event["_compiled"] = parse_ruleset_best_effort(event["config"]["rules"])
             with self.sessions_lock:
                 session = self.sessions.get(session_id)
                 if session is None:
@@ -468,6 +477,8 @@ class NightWatch:
             if session is None:
                 raise ApiError(400, "UNKNOWN_SESSION")
         self._validate_account_refs(session, event)
+        if event_type == "RULES_UPDATE":
+            event["_compiled"] = parse_ruleset_best_effort(event["rules"])
         return session.submit(event)
 
     @staticmethod

@@ -32,5 +32,5 @@ The Night 0 fixture is not included in this repository; pass its local path to t
 ## Operational cautions
 
 - State is volatile and local to one process; restarts or multiple replicas lose/split sessions.
-- The final-response aggregation for multiple matching non-stopping rules is not specified in the documents. The current implementation uses the user's selected interim interpretation: most severe decision (`DECLINE > HOLD > APPROVE`) and unique non-`NONE` reasons in evaluation order. Confirm with organizers if possible.
+- Strictest decision wins (`DECLINE > HOLD > APPROVE`); `reason_codes` come only from matched rules with the winning decision; duplicates are compared ignoring `received_at` (organizer clarification).
 - Do not deploy or commit after the event's submission deadline. Keep any credentials in host environment variables, never in the repository.

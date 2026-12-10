@@ -129,6 +129,12 @@ def night0():
     s, b, _ = post(ev6)
     check("duplicate seq 6 identical", (s, {k: b.get(k) for k in GRADED + ["balance_after", "facts"]}) ==
           (stored[6][0], {k: stored[6][1].get(k) for k in GRADED + ["balance_after", "facts"]}), f"{s} {b}")
+    late = copy.deepcopy(ev6)
+    late["received_at"] = "2026-12-10T23:21:30+06:00"   # organizer: duplicates may differ in received_at only
+    s, b, _ = post(late)
+    check("duplicate seq 6 with different received_at replays (not 409)",
+          s == stored[6][0] and b.get("decision") == stored[6][1].get("decision")
+          and b.get("balance_after") == stored[6][1].get("balance_after"), f"{s} {b}")
     bad = copy.deepcopy(ev6)
     bad["amount"] = 15001
     s, b, _ = post(bad)

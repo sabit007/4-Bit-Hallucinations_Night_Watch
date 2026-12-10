@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from service import ApiError, NightWatch
@@ -101,6 +102,23 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(response, {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []})
         self.assertEqual(app.sessions["S-BEST-EFFORT"].rules, [])
 
+    def test_rule_compilation_runs_outside_global_lock_and_is_not_fingerprinted(self):
+        app = NightWatch()
+
+        def compile_without_lock(raw):
+            self.assertFalse(app.sessions_lock.locked())
+            return {"decision": "APPROVE", "reason": "NONE"}, []
+
+        request = start("S-OUTSIDE-LOCK", rules("broken"))
+        with patch("service.parse_ruleset_best_effort", side_effect=compile_without_lock):
+            status, response = app.decide(request)
+            self.assertEqual(status, 200)
+            self.assertEqual(response["decision"], "ACK")
+            status, duplicate = app.decide(request)
+            self.assertEqual(status, 200)
+            self.assertEqual(duplicate, response)
+        self.assertNotIn("_compiled", app.sessions["S-OUTSIDE-LOCK"].history[0])
+
     def test_hold_reservation_and_fraud_release_are_idempotent(self):
         app = NightWatch()
         text = "If the amount is at least 500, hold it as mule activity and keep checking the rest."
@@ -110,6 +128,9 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(held["decision"], "HOLD")
         self.assertEqual(held["balance_after"], 500)
         self.assertNotIn("event.amount", held.get("facts", {}))
+        delayed_duplicate = cashout("S-HOLD", 2, 500)
+        delayed_duplicate["received_at"] = "2026-12-10T23:00:10+06:00"
+        self.assertEqual(app.decide(delayed_duplicate), (200, held))
 
         verdict = {
             "session_id": "S-HOLD",
@@ -148,7 +169,7 @@ class ServiceTests(unittest.TestCase):
         status, response = app.decide(cashout("S-FREEZE", 2, 100))
         self.assertEqual(status, 200)
         self.assertEqual(response["decision"], "DECLINE")
-        self.assertEqual(response["reason_codes"], ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"])
+        self.assertEqual(response["reason_codes"], ["ACCOUNT_TAKEOVER"])
         self.assertEqual(response["matched_rules"], ["R-HOLD", "R-DECLINE"])
         self.assertEqual(response["actions"], [{"type": "FREEZE", "account_id": "A-1"}])
 

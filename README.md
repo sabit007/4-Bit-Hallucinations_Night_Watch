@@ -29,7 +29,7 @@ The Night 0 fixture is not included in this repository; pass its local path to t
 
 The service orders events per session, buffers out-of-order events until the configured gap timeout, and replays identical duplicates idempotently. Its ledger tracks available balances, holds, and freezes. Spoken rules compile to a condition tree, which is evaluated against built-in and event-derived facts before the decision pipeline applies the result. State is in memory, so run exactly one process and one instance.
 
-When multiple non-stopping rules match, the implementation uses the most severe decision (`DECLINE > HOLD > APPROVE`) and de-duplicates non-`NONE` reason codes in evaluation order. The specifications do not define this aggregation, so it remains an interpretation.
+Strictest decision wins (`DECLINE > HOLD > APPROVE`); `reason_codes` come only from matched rules with the winning decision; duplicates are compared ignoring `received_at` (organizer clarification).
 
 ## AI tools used
 
