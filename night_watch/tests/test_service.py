@@ -60,6 +60,47 @@ def cashout(session_id, seq, amount):
 
 
 class ServiceTests(unittest.TestCase):
+    def test_bad_rules_are_skipped_and_management_events_ack(self):
+        app = NightWatch()
+        mixed = {
+            "version": "mixed",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-GOOD",
+                    "priority": 1,
+                    "enabled": True,
+                    "text": "If the amount is at least 500, hold it as mule activity and keep checking the rest.",
+                },
+                {
+                    "id": "R-BAD",
+                    "priority": 2,
+                    "enabled": True,
+                    "text": (
+                        "If the customer is elderly and the amount is at least 1, "
+                        "decline it as account takeover and keep checking the rest."
+                    ),
+                },
+            ],
+        }
+        status, response = app.decide(start("S-BEST-EFFORT", mixed))
+        self.assertEqual(status, 200)
+        self.assertEqual(response, {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []})
+        self.assertEqual([rule.rule_id for rule in app.sessions["S-BEST-EFFORT"].rules], ["R-GOOD"])
+
+        update = {
+            "session_id": "S-BEST-EFFORT",
+            "seq": 2,
+            "type": "RULES_UPDATE",
+            "ts": "2026-12-10T23:01:00+06:00",
+            "received_at": "2026-12-10T23:01:00+06:00",
+            "rules": {"version": "bad-only", "default": {}, "rules": [{"enabled": True, "text": "broken"}]},
+        }
+        status, response = app.decide(update)
+        self.assertEqual(status, 200)
+        self.assertEqual(response, {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []})
+        self.assertEqual(app.sessions["S-BEST-EFFORT"].rules, [])
+
     def test_hold_reservation_and_fraud_release_are_idempotent(self):
         app = NightWatch()
         text = "If the amount is at least 500, hold it as mule activity and keep checking the rest."

@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from facts import MONEY_IN, MONEY_OUT, compute_facts
-from rules import CompileError, Rule, evaluate, parse_ruleset
+from rules import Rule, evaluate, parse_ruleset_best_effort
 
 
 class ApiError(Exception):
@@ -231,17 +231,7 @@ class NightSession:
         self.gap_started: float | None = None
         self.default = {"decision": "APPROVE", "reason": "NONE"}
         self.rules: list[Rule] = []
-        self.compilation_error: str | None = None
-        try:
-            self.default, self.rules = parse_ruleset(config["rules"])
-        except (CompileError, KeyError, TypeError, ValueError) as exc:
-            self.compilation_error = str(exc)
-            default = config["rules"].get("default", {})
-            if isinstance(default, dict):
-                self.default = {
-                    "decision": default.get("decision", "APPROVE"),
-                    "reason": default.get("reason", "NONE"),
-                }
+        self.default, self.rules = parse_ruleset_best_effort(config["rules"])
 
     def submit(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         seq = event["seq"]
@@ -296,25 +286,17 @@ class NightSession:
         seq = event["seq"]
         event_type = event["type"]
         self.payloads[seq] = _canonical_payload(event)
-        try:
-            body = self._apply(event)
-            status = 200
-        except CompileError:
-            status, body = 422, {"error": "COMPILATION_FAILED"}
+        body = self._apply(event)
+        status = 200
         self.responses[seq] = (status, body)
         self.history.append(copy.deepcopy(event))
 
     def _apply(self, event: dict[str, Any]) -> dict[str, Any]:
         event_type = event["type"]
         if event_type == "SESSION_START":
-            if self.compilation_error:
-                raise CompileError(self.compilation_error)
             return _ack()
         if event_type == "RULES_UPDATE":
-            try:
-                default, rules = parse_ruleset(event["rules"])
-            except (CompileError, KeyError, TypeError, ValueError) as exc:
-                raise CompileError(str(exc)) from exc
+            default, rules = parse_ruleset_best_effort(event["rules"])
             self.default, self.rules = default, rules
             return _ack()
         if event_type == "ANALYST_VERDICT":

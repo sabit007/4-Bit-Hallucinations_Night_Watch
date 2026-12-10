@@ -1,11 +1,15 @@
 import re
 import unicodedata
 from dataclasses import dataclass
+import logging
 from typing import Any
 
 
 class CompileError(ValueError):
     pass
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -29,6 +33,45 @@ def parse_ruleset(raw: dict[str, Any]) -> tuple[dict[str, str], list[Rule]]:
         parsed.append(compile_rule(item))
     parsed.sort(key=lambda rule: (rule.priority, rule.rule_id))
     return {"decision": default["decision"], "reason": default["reason"]}, parsed
+
+
+def parse_ruleset_best_effort(raw: Any) -> tuple[dict[str, str], list[Rule]]:
+    default = {"decision": "APPROVE", "reason": "NONE"}
+    if not isinstance(raw, dict):
+        return default, []
+    candidate = raw.get("default")
+    if (
+        isinstance(candidate, dict)
+        and candidate.get("decision") in {"APPROVE", "HOLD", "DECLINE"}
+        and candidate.get("reason")
+        in {
+            "ACCOUNT_TAKEOVER",
+            "MULE_ACTIVITY",
+            "SOCIAL_ENGINEERING_SCAM",
+            "CARD_TESTING",
+            "DORMANT_REACTIVATION",
+            "NONE",
+        }
+    ):
+        default = {"decision": candidate["decision"], "reason": candidate["reason"]}
+
+    parsed = []
+    items = raw.get("rules")
+    if not isinstance(items, list):
+        return default, parsed
+    for item in items:
+        if not isinstance(item, dict) or not item.get("enabled"):
+            continue
+        try:
+            parsed.append(compile_rule(item))
+        except (CompileError, KeyError, TypeError, ValueError) as exc:
+            logger.warning(
+                "Skipping rule id=%r after compilation failed (%s)",
+                item.get("id"),
+                type(exc).__name__,
+            )
+    parsed.sort(key=lambda rule: (rule.priority, rule.rule_id))
+    return default, parsed
 
 
 def compile_rule(item: dict[str, Any]) -> Rule:
