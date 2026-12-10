@@ -2,7 +2,7 @@
 
 Night Watch is a real-time fraud rule engine for the Byte City preliminary. It exposes `GET /health` and `POST /decide`, evaluates event rules, and maintains per-session state.
 
-**Base URL:** (added after deployment)
+**Base URL:** [https://web-production-2ad45b24.up.railway.app/](https://web-production-2ad45b24.up.railway.app/)
 
 ## Setup and run
 

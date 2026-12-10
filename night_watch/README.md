@@ -2,6 +2,8 @@
 
 A deterministic HTTP service for the Byte City Night Watch preliminary. It exposes `GET /health` and `POST /decide`, keeps per-night state in memory, and uses only the Python standard library.
 
+**Base URL:** [https://web-production-2ad45b24.up.railway.app/](https://web-production-2ad45b24.up.railway.app/)
+
 ## Run locally
 
 Requires Python 3.10 or newer.
